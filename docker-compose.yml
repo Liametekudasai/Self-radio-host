@@ -1,0 +1,59 @@
+version: '3.8'
+
+services:
+  # Frontend Service
+  radio-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - VITE_API_URL=http://localhost:5000
+    volumes:
+      - ./dist:/app/dist:ro
+    depends_on:
+      - radio-backend
+    restart: unless-stopped
+    networks:
+      - radio-network
+
+  # Backend Service
+  radio-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    ports:
+      - "5000:5000"
+      - "8080:8080"
+    environment:
+      - FLASK_ENV=production
+      - PYTHONPATH=/app
+    volumes:
+      - ./music:/app/music
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./tts:/app/tts
+    restart: unless-stopped
+    networks:
+      - radio-network
+
+  # Optional: Database service (if using PostgreSQL instead of SQLite)
+  # radio-db:
+  #   image: postgres:13
+  #   environment:
+  #     POSTGRES_DB: radio_host
+  #     POSTGRES_USER: radio_user
+  #     POSTGRES_PASSWORD: radio_password
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #   networks:
+  #     - radio-network
+
+networks:
+  radio-network:
+    driver: bridge
+
+volumes:
+  postgres_data:

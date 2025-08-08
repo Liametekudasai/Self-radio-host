@@ -1,0 +1,25 @@
+# Python dependencies for Self Radio Host backend
+Flask==2.3.3
+Flask-CORS==4.0.0
+Flask-SocketIO==5.3.6
+python-socketio==5.9.0
+
+# Audio processing and metadata
+mutagen==1.47.0
+pydub==0.25.1
+
+# TTS Integration (Piper TTS)
+# Note: Piper TTS installation instructions:
+# 1. Download Piper binary from: https://github.com/rhasspy/piper/releases
+# 2. Download voice models from: https://github.com/rhasspy/piper/blob/master/VOICES.md
+# 3. Place in /home/project/tts/ directory
+
+# Audio processing (optional)
+librosa==0.10.1
+soundfile==0.12.1
+
+# Database
+# sqlite3 is built into Python standard library
+
+# Additional utilities
+# pathlib, threading, json, os, time, datetime are built into Python standard library
