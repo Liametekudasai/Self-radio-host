@@ -108,9 +108,6 @@ class FMTransmitter:
         logger.info("Audio writer thread started")
         
         try:
-            # Wait a moment for PiFmRds to start and open the FIFO
-            time.sleep(1.0)
-            
             # Open FIFO for writing (this will block until PiFmRds opens it for reading)
             logger.debug("Opening FIFO for writing...")
             self._fifo_writer = open(self.audio_fifo, 'wb', buffering=0)
@@ -126,6 +123,7 @@ class FMTransmitter:
             
             logger.debug(f"Audio parameters: {sample_rate}Hz, {channels}ch, {bytes_per_sample}B/sample, {chunk_size}B chunks")
             
+            # Use the lock-free check inside the loop for performance
             while self.running and self.is_transmitting():
                 try:
                     # Get audio data from buffer or use silence
@@ -160,7 +158,41 @@ class FMTransmitter:
                 except:
                     pass
                 self._fifo_writer = None
+
+            # If the process died, make sure we clean it up
+            with self._lock:
+                self._reap_process()
+
             logger.info("Audio writer thread stopped")
+
+    def _reap_process(self):
+        """
+        Checks if the process has terminated and cleans up resources if it has.
+        MUST be called from within a lock.
+        """
+        if not self.process:
+            return
+
+        poll_result = self.process.poll()
+        if poll_result is not None:
+            logger.warning(f"Reaping terminated PiFmRds process (exit code: {poll_result})")
+
+            # Try to get output for debugging
+            try:
+                stdout, stderr = self.process.communicate(timeout=0.1)
+                stdout_str = stdout.decode('utf-8', 'ignore')
+                stderr_str = stderr.decode('utf-8', 'ignore')
+                if stdout_str.strip():
+                    logger.info(f"PiFmRds stdout: {stdout_str.strip()}")
+                if stderr_str.strip():
+                    logger.warning(f"PiFmRds stderr: {stderr_str.strip()}")
+            except Exception:
+                pass # Ignore errors during reaping
+
+            self.process = None
+            self.running = False
+            # Don't call _cleanup() here to avoid recursive locking issues
+            # The main methods (start/stop) are responsible for full cleanup.
     
     def send_audio(self, audio_data):
         """Queue audio data for transmission"""
@@ -222,6 +254,9 @@ class FMTransmitter:
         """Start FM transmission"""
         with self._lock:
             try:
+                # Clean up any previously terminated process
+                self._reap_process()
+
                 if not self.is_available():
                     logger.error("PiFmRds not available")
                     return False
@@ -296,29 +331,16 @@ class FMTransmitter:
                 self.audio_thread.start()
                 logger.info("Audio writer thread started")
                 
-                # Give the process time to start and stabilize
-                time.sleep(3.0)
+                # Give the process time to start up. A short sleep is needed
+                # for poll() to work correctly on a process that fails instantly.
+                time.sleep(1.5)
                 
-                # Check if process is still running
-                if self.process is not None:
-                    poll_result = self.process.poll()
-                    if poll_result is not None:
-                        # Process has already terminated
-                        try:
-                            stdout, stderr = self.process.communicate(timeout=1)
-                            stdout_str = stdout.decode() if stdout else "No output"
-                            stderr_str = stderr.decode() if stderr else "No errors"
-                        except:
-                            stdout_str = "Could not read output"
-                            stderr_str = "Could not read errors"
-                        
-                        logger.error(f"PiFmRds failed to start (exit code: {poll_result})")
-                        logger.error(f"stdout: {stdout_str}")
-                        logger.error(f"stderr: {stderr_str}")
-                        
-                        self.process = None
-                        self._cleanup()
-                        return False
+                # Check if process is still running.
+                self._reap_process()
+                if not self.is_transmitting():
+                    logger.error("PiFmRds failed to start or terminated prematurely.")
+                    self._cleanup()
+                    return False
                 
                 logger.info("FM transmission started successfully")
                 return True
@@ -408,49 +430,45 @@ class FMTransmitter:
                 logger.error(f"Error stopping FM transmission: {e}")
     
     def is_transmitting(self):
-        """Check if FM transmission is active"""
+        """
+        Check if FM transmission is active. This is a lock-free, read-only check.
+        It may briefly report true for a process that has just died.
+        """
         if self.process is None:
             return False
         
-        try:
-            # Check if process is still running
-            poll_result = self.process.poll()
-            if poll_result is not None:
-                # Process has terminated
-                logger.warning(f"PiFmRds process terminated with code: {poll_result}")
-                self.process = None
-                self.running = False
-                return False
-            
-            return True
-        except Exception as e:
-            logger.error(f"Error checking transmission status: {e}")
-            return False
+        # poll() is thread-safe. Returns None if running, or exit code if terminated.
+        return self.process.poll() is None
     
     def get_status(self):
         """Get detailed status information"""
-        try:
-            return {
-                'available': self.is_available(),
-                'transmitting': self.is_transmitting(),
-                'frequency': self.frequency,
-                'power': self.power,
-                'executable': self.pifm_cmd,
-                'process_id': self.process.pid if self.process else None,
-                'sudo_access': self.test_sudo_access(),
-                'using_setuid_wrapper': 'pifm_wrapper' in (self.pifm_cmd or ''),
-                'fifo_exists': os.path.exists(self.audio_fifo),
-                'audio_buffer_size': len(self._audio_buffer) if hasattr(self, '_audio_buffer') else 0,
-                'audio_thread_alive': self.audio_thread.is_alive() if self.audio_thread else False
-            }
-        except Exception as e:
-            logger.error(f"Error getting status: {e}")
-            return {
-                'available': False,
-                'transmitting': False,
-                'frequency': self.frequency,
-                'error': str(e)
-            }
+        with self._lock:
+            # Ensure we have the latest process status
+            self._reap_process()
+
+            try:
+                is_transmitting = self.is_transmitting()
+                return {
+                    'available': self.is_available(),
+                    'transmitting': is_transmitting,
+                    'frequency': self.frequency,
+                    'power': self.power,
+                    'executable': self.pifm_cmd,
+                    'process_id': self.process.pid if is_transmitting and self.process else None,
+                    'sudo_access': self.test_sudo_access(),
+                    'using_setuid_wrapper': 'pifm_wrapper' in (self.pifm_cmd or ''),
+                    'fifo_exists': os.path.exists(self.audio_fifo),
+                    'audio_buffer_size': len(self._audio_buffer) if hasattr(self, '_audio_buffer') else 0,
+                    'audio_thread_alive': self.audio_thread.is_alive() if self.audio_thread else False
+                }
+            except Exception as e:
+                logger.error(f"Error getting status: {e}")
+                return {
+                    'available': False,
+                    'transmitting': False,
+                    'frequency': self.frequency,
+                    'error': str(e)
+                }
     
     def get_diagnostic_info(self):
         """Get diagnostic information for troubleshooting"""
